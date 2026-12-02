@@ -1,5 +1,7 @@
 """API 关键自测：开单/核算/记实借/报工/拒收/幂等/版本一致性。"""
 
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -223,6 +225,220 @@ def test_reused_type_borrow_turnover():
     assert plan["borrow_by_type"] == {"d": 1}
     assert plan["steps"][0]["line_index"] == 0
     assert plan["steps"][1]["borrow_total"] == 0  # 拆回字周转，无需再借
+
+
+# ---------- 并发争最后一粒散字 ----------
+
+def test_concurrent_reports_cannot_double_spend_last_piece():
+    """两行同时报工，只共享最后一粒散字：恰一行通过。
+
+    修复前「只读核对 + 另开写事务」会让两行都看到同一粒字而都通过，
+    散字被扣成负数，两行都变 done，核算里再也找不到本该待改的行。
+    """
+    import tempfile
+    import threading
+
+    from app import db, service
+    from app.schemas import LineIn, OrderCreate
+
+    # 用独立库与独立连接，模拟两个并发请求（TestClient 共用进程亦可，但
+    # 这里直接走连接层，线程真正并发）。
+    path = tempfile.NamedTemporaryFile(prefix="huozi-race-", suffix=".db", delete=False)
+    path.close()
+    db.init_db(path.name)
+    try:
+        with db.get_conn(path.name) as c:
+            order = service.create_order(
+                c,
+                OrderCreate(
+                    lines=[
+                        LineIn(original=["a"], revised=["x"]),
+                        LineIn(original=["a"], revised=["x"]),
+                    ],
+                    loose={"x": 1},
+                ),
+            )
+        oid = order["order_id"]
+        barrier = threading.Barrier(2)
+        outcomes = {}
+
+        def worker(i):
+            barrier.wait()
+            with db.get_conn(path.name) as c:
+                try:
+                    outcomes[i] = service.report_done(c, oid, i, None)
+                except service.Reject as exc:
+                    outcomes[i] = exc.code
+
+        ts = [threading.Thread(target=worker, args=(i,)) for i in (0, 1)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+
+        with db.get_conn(path.name) as c:
+            state = service.order_to_dict(c, oid)
+            plan = service.make_plan(c, oid)
+        oks = [i for i, v in outcomes.items() if isinstance(v, dict)]
+        rejects = [i for i, v in outcomes.items() if v == "insufficient_pieces"]
+        assert len(oks) == 1 and len(rejects) == 1, outcomes
+        assert all(n >= 0 for n in state["loose"].values()), state["loose"]
+        assert state["loose"]["x"] == 0
+        statuses = [l["status"] for l in state["lines"]]
+        assert sorted(statuses) == ["done", "pending"]  # 另一行仍待改
+        # 核算仍能找到本该待改的那一行
+        assert plan["pending_line_indices"] == [rejects[0]]
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.unlink(path.name + suffix)
+            except OSError:
+                pass
+
+
+def test_ledger_read_does_not_block_other_order_borrow():
+    """读整本散字账/核算不阻塞别的单登记实借（WAL 只读快照）。"""
+    import tempfile
+    import threading
+    import time
+
+    from app import db, service
+    from app.schemas import LineIn, OrderCreate
+
+    path = tempfile.NamedTemporaryFile(prefix="huozi-rw-", suffix=".db", delete=False)
+    path.close()
+    db.init_db(path.name)
+    try:
+        with db.get_conn(path.name) as c:
+            a = service.create_order(
+                c, OrderCreate(lines=[LineIn(original=[], revised=["x"])], loose={})
+            )
+            b = service.create_order(
+                c, OrderCreate(lines=[LineIn(original=[], revised=["y"])], loose={})
+            )
+        read_started = threading.Event()
+        seen = {}
+
+        def reader():
+            conn = db._connect(path.name)
+            conn.execute("BEGIN")
+            try:
+                seen["snapshot"] = db.snapshot(conn, a["order_id"])[:2]
+                read_started.set()
+                time.sleep(0.3)  # 持有读快照
+            finally:
+                conn.execute("ROLLBACK")
+                conn.close()
+
+        def writer():
+            read_started.wait()
+            t0 = time.perf_counter()
+            with db.get_conn(path.name) as c:
+                service.register_borrow(c, b["order_id"], {"y": 1})
+            seen["write_seconds"] = time.perf_counter() - t0
+
+        tr = threading.Thread(target=reader)
+        tw = threading.Thread(target=writer)
+        tw.start()
+        tr.start()
+        tr.join()
+        tw.join()
+        # 读快照看到了 A 的旧版本与空账；B 的借字不被读事务挡住
+        assert seen["snapshot"] == (1, {})
+        assert seen["write_seconds"] < 0.3, seen["write_seconds"]
+    finally:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.unlink(path.name + suffix)
+            except OSError:
+                pass
+
+
+def test_split_return_feeds_next_line():
+    """先拆回的字可供下一行用：L0 a->b 拆回 a，L1 c->a 用这粒 a，零新借。"""
+    o = _make(
+        [
+            {"original": ["a"], "revised": ["b"]},
+            {"original": ["c"], "revised": ["a"]},
+        ]
+    )
+    oid = o["order_id"]
+    client.post(f"/orders/{oid}/borrow", json={"pieces": {"b": 1}})
+    r0 = client.post(f"/orders/{oid}/report", json={"line_index": 0})
+    assert r0.status_code == 200
+    assert r0.json()["loose"] == {"a": 1, "b": 0}
+    # L1 需 a 1：直接吃 L0 拆回的 a，无需再借
+    r1 = client.post(f"/orders/{oid}/report", json={"line_index": 1})
+    assert r1.status_code == 200
+    assert r1.json()["consumed"] == {"a": 1}
+    assert r1.json()["returned"] == {"c": 1}
+    assert r1.json()["loose"] == {"a": 0, "b": 0, "c": 1}
+
+
+def test_done_report_expected_version_semantics():
+    """已完工行重报：版本相符或未带版本都按原格式幂等返回；版本不符仍 409。"""
+    o = _make(
+        [
+            {"original": ["a"], "revised": ["b"]},
+            {"original": ["c"], "revised": ["d"]},
+        ],
+        loose={"b": 1, "d": 1},
+    )
+    oid = o["order_id"]
+    r = client.post(f"/orders/{oid}/report", json={"line_index": 0})
+    assert r.status_code == 200
+    done_version = r.json()["version"]
+    assert done_version == 2
+
+    # 未带版本：原格式、字数与版本照旧
+    r = client.post(f"/orders/{oid}/report", json={"line_index": 0})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["already_done"] is True and body["version"] == done_version
+    assert body["consumed"] == {} and body["returned"] == {}
+    assert body["loose"] == {"a": 1, "b": 0, "d": 1}
+
+    # 版本相符：同样幂等
+    r = client.post(
+        f"/orders/{oid}/report",
+        json={"line_index": 0, "expected_version": done_version},
+    )
+    assert r.status_code == 200
+    assert r.json()["already_done"] is True
+    assert r.json()["version"] == done_version
+
+    # 别行报工把版本推进后再带旧版本重报：409，且不改账
+    r = client.post(f"/orders/{oid}/report", json={"line_index": 1})
+    assert r.status_code == 200 and r.json()["version"] == 3
+    r = client.post(
+        f"/orders/{oid}/report",
+        json={"line_index": 0, "expected_version": done_version},
+    )
+    assert r.status_code == 409
+    assert r.json()["code"] == "version_conflict"
+    assert client.get(f"/orders/{oid}").json()["version"] == 3
+
+
+def test_reject_event_records_judging_version_and_plan_same_snapshot():
+    """拒收流水记判断所据版本；核算按同一版散字与待改行出结果。"""
+    o = _make([{"original": ["a"], "revised": ["b"]}], loose={})
+    oid = o["order_id"]
+    r = client.post(f"/orders/{oid}/report", json={"line_index": 0})
+    assert r.status_code == 422
+    events = client.get(f"/orders/{oid}/events").json()["events"]
+    reject = events[-1]
+    assert reject["kind"] == "report_reject"
+    assert reject["version"] == 1  # 当时判断所据版本，不是改动后的版本
+    assert reject["payload"]["shortages"] == {"b": 1}
+    # 拒收不改账：版本、散字、行状态都不变；核算仍按版本 1 看到该待改行
+    state = client.get(f"/orders/{oid}").json()
+    assert state["version"] == 1
+    assert state["loose"] == {}
+    assert state["lines"][0]["status"] == "pending"
+    plan = client.get(f"/orders/{oid}/plan").json()
+    assert plan["version"] == 1
+    assert plan["pending_line_indices"] == [0]
+    assert plan["borrow_by_type"] == {"b": 1}
 
 
 if __name__ == "__main__":

@@ -23,34 +23,43 @@ def _new_id() -> str:
 # ---------- 序列化 ----------
 
 def order_to_dict(conn, order_id: str) -> Dict[str, Any]:
-    row = db.get_order_row(conn, order_id)
-    if row is None:
-        raise KeyError(order_id)
-    ledger = db.get_ledger(conn, order_id)
-    lines = []
-    for lr in db.get_lines(conn, order_id):
-        lines.append(
-            {
-                "index": lr["line_index"],
-                "original": _loads(lr["original"]),
-                "revised": _loads(lr["revised"]),
-                "changed": bool(lr["changed"]),
-                "status": lr["status"],
-                "completed_at": lr["completed_at"],
-            }
-        )
-    return {
-        "order_id": row["order_id"],
-        "title": row["title"],
-        "version": row["version"],
-        "lines": lines,
-        "loose": {t: v["loose"] for t, v in sorted(ledger.items())},
-        "borrowed_total": {
-            t: v["borrowed"] for t, v in sorted(ledger.items()) if v["borrowed"] > 0
-        },
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
+    # 版本、行状态、散字须来自同一快照；用自己的只读事务保证回执/查询
+    # 里整本账与标注的版本对得上。WAL 下读事务不阻塞别的单登记实借。
+    own_tx = not conn.in_transaction
+    if own_tx:
+        conn.execute("BEGIN")
+    try:
+        row = db.get_order_row(conn, order_id)
+        if row is None:
+            raise KeyError(order_id)
+        ledger = db.get_ledger(conn, order_id)
+        lines = []
+        for lr in db.get_lines(conn, order_id):
+            lines.append(
+                {
+                    "index": lr["line_index"],
+                    "original": _loads(lr["original"]),
+                    "revised": _loads(lr["revised"]),
+                    "changed": bool(lr["changed"]),
+                    "status": lr["status"],
+                    "completed_at": lr["completed_at"],
+                }
+            )
+        return {
+            "order_id": row["order_id"],
+            "title": row["title"],
+            "version": row["version"],
+            "lines": lines,
+            "loose": {t: v["loose"] for t, v in sorted(ledger.items())},
+            "borrowed_total": {
+                t: v["borrowed"] for t, v in sorted(ledger.items()) if v["borrowed"] > 0
+            },
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+    finally:
+        if own_tx and conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 def _loads(s: str) -> List[str]:
@@ -146,9 +155,13 @@ class Reject(Exception):
 def report_done(
     conn, order_id: str, line_index: int, expected_version: Optional[int]
 ) -> Dict[str, Any]:
-    # ---- 第一阶段：只读事务内核对（快照），任何拒收都不动账 ----
-    conn.execute("BEGIN")
-    try:
+    # 核对与落账必须在同一把写锁内完成：若先只读核对、再另开写事务，
+    # 两行并发报工都会看到同一份散字而各自通过，把最后一粒字扣成负数。
+    # 版本不符、缺字、行不符等拒收一律只留流水，不改散字/状态/版本。
+    result: Optional[Dict[str, Any]] = None
+    rejection: Optional[Reject] = None
+    with db.write_tx(conn):
+        now = _now()
         row = db.get_order_row(conn, order_id)
         if row is None:
             raise KeyError(order_id)
@@ -167,9 +180,9 @@ def report_done(
         if lr["status"] == "untouched":
             raise Reject("line_untouched", f"第 {line_index} 行未改文，不动行，无需报工")
 
-        # 重复报完同一行：幂等，不再增减字数
+        # 重复报完同一行：幂等，不再增减字数，版本与字数照旧
         if lr["status"] == "done":
-            already = {
+            result = {
                 "order_id": order_id,
                 "version": version,
                 "line_index": line_index,
@@ -179,79 +192,75 @@ def report_done(
                 "returned": {},
                 "loose": order_to_dict(conn, order_id)["loose"],
             }
-            conn.execute("ROLLBACK")
-            return already
+        else:
+            original: List[str] = _loads(lr["original"])
+            revised: List[str] = _loads(lr["revised"])
+            need = counts(revised)          # 排整行所需各类字粒
+            returned = counts(original)     # 本行拆回
 
-        original: List[str] = _loads(lr["original"])
-        revised: List[str] = _loads(lr["revised"])
-        need = counts(revised)          # 排整行所需各类字粒
-        returned = counts(original)     # 本行拆回
+            ledger = db.get_ledger(conn, order_id)
+            # 核对：入账时散字（含已记实借）+ 本行拆回，须够排整行
+            shortages: Dict[str, int] = {}
+            for t, n in need.items():
+                available = ledger.get(t, {}).get("loose", 0) + returned.get(t, 0)
+                if available < n:
+                    shortages[t] = n - available
 
-        ledger = db.get_ledger(conn, order_id)
-        # 核对：入账时散字 + 本行拆回，须够排整行
-        shortages: Dict[str, int] = {}
-        for t, n in need.items():
-            available = ledger.get(t, {}).get("loose", 0) + returned.get(t, 0)
-            if available < n:
-                shortages[t] = n - available
-    finally:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-
-    if shortages:
-        # 拒收不改账：独立短事务只留拒收流水，版本与散字均不变
-        with db.write_tx(conn):
-            if db.get_order_row(conn, order_id) is None:  # pragma: no cover
-                raise KeyError(order_id)
-            db.add_event(
-                conn,
-                order_id,
-                version,
-                "report_reject",
-                {"line_index": line_index, "shortages": shortages},
-                _now(),
-            )
-        raise Reject(
-            "insufficient_pieces",
-            f"散字加本行拆回仍不足，缺口 {shortages}；拒收，台账未改动",
-        )
-
-    # ---- 第二阶段：核对通过，写事务更新散字与行状态 ----
-    with db.write_tx(conn):
-        now = _now()
-        # 先拆回再扣改稿，一次更新散字
-        for t, n in returned.items():
-            db.upsert_piece(conn, order_id, t, loose_delta=n, borrowed_delta=0)
-        for t, n in need.items():
-            db.upsert_piece(conn, order_id, t, loose_delta=-n, borrowed_delta=0)
-        conn.execute(
-            "UPDATE order_lines SET status = 'done', completed_at = ? "
-            "WHERE order_id = ? AND line_index = ?",
-            (now, order_id, line_index),
-        )
-        new_version = db.bump_version(conn, order_id, now)
-        db.add_event(
-            conn,
-            order_id,
-            new_version,
-            "report_done",
-            {"line_index": line_index, "returned": dict(returned), "consumed": dict(need)},
-            now,
-        )
-        loose_after = {
-            t: v["loose"]
-            for t, v in sorted(db.get_ledger(conn, order_id).items())
-        }
-        return {
-            "order_id": order_id,
-            "version": new_version,
-            "line_index": line_index,
-            "status": "done",
-            "already_done": False,
-            "consumed": dict(need),
-            "returned": dict(returned),
-            "loose": loose_after,
-        }
+            if shortages:
+                # 拒收不改账：流水记下当时判断所据的版本；先提交流水再抛
+                db.add_event(
+                    conn,
+                    order_id,
+                    version,
+                    "report_reject",
+                    {"line_index": line_index, "shortages": shortages},
+                    now,
+                )
+                rejection = Reject(
+                    "insufficient_pieces",
+                    f"散字加本行拆回仍不足，缺口 {shortages}；拒收，台账未改动",
+                )
+            else:
+                # 核对通过：先拆回再扣改稿，散字、行状态、版本、完工流水一起提交
+                for t, n in returned.items():
+                    db.upsert_piece(conn, order_id, t, loose_delta=n, borrowed_delta=0)
+                for t, n in need.items():
+                    db.upsert_piece(conn, order_id, t, loose_delta=-n, borrowed_delta=0)
+                conn.execute(
+                    "UPDATE order_lines SET status = 'done', completed_at = ? "
+                    "WHERE order_id = ? AND line_index = ?",
+                    (now, order_id, line_index),
+                )
+                new_version = db.bump_version(conn, order_id, now)
+                db.add_event(
+                    conn,
+                    order_id,
+                    new_version,
+                    "report_done",
+                    {
+                        "line_index": line_index,
+                        "returned": dict(returned),
+                        "consumed": dict(need),
+                    },
+                    now,
+                )
+                result = {
+                    "order_id": order_id,
+                    "version": new_version,
+                    "line_index": line_index,
+                    "status": "done",
+                    "already_done": False,
+                    "consumed": dict(need),
+                    "returned": dict(returned),
+                    "loose": {
+                        t: v["loose"]
+                        for t, v in sorted(db.get_ledger(conn, order_id).items())
+                    },
+                }
+    if rejection is not None:
+        raise rejection
+    assert result is not None
+    return result
 
 
 # ---------- 核算 ----------
